@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitter Bookmarks Sync to Local
 // @namespace    http://tampermonkey.net/
-// @version      0.3
+// @version      0.5
 // @description  Intercept XHR to sync bookmarks, with auto-scroll and unattended periodic sync.
 // @author       Gemini
 // @match        https://x.com/*
@@ -9,6 +9,7 @@
 // @run-at       document-start
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
+// @connect      localhost
 // ==/UserScript==
 
 ;(function () {
@@ -35,7 +36,7 @@
 
   const onSyncPage = () => SYNC_PATHS.some((p) => window.location.pathname.includes(p))
 
-  console.log('[TBD v0.3] Terminal UI Edition loaded.')
+  console.log('[TBD v0.5] Terminal UI Edition loaded.')
 
   const UI = {
     el: null,
@@ -282,6 +283,215 @@
     console.log(`[TBD] GraphQL operation seen and ignored: ${op}`)
   }
 
+  // x.com renamed the operation from Bookmarks to BookmarkTimeline and moved it
+  // from XHR to fetch (December 2026). Both generations are accepted.
+  const isBookmarksUrl = (url) =>
+    url.includes('graphql') && /\/Bookmark(s|Timeline)$/.test(url.split(/[?#]/)[0])
+
+  // Usually one JSON document, but a streamed response carries several.
+  const parseDocs = (text) => {
+    try {
+      return [JSON.parse(text)]
+    } catch (e) {}
+    const docs = []
+    for (const line of text.split('\n')) {
+      const start = line.indexOf('{')
+      if (start < 0) continue
+      try {
+        docs.push(JSON.parse(line.slice(start)))
+      } catch (e) {}
+    }
+    return docs
+  }
+
+  // Go's time.RubyDate in UTC, e.g. "Wed Aug 19 10:00:00 +0000 2026".
+  const rubyDate = (ms) => {
+    const [dow, day, month, year, time] = new Date(Number(ms)).toUTCString().replace(',', '').split(' ')
+    return `${dow} ${month} ${day} ${time} +0000 ${year}`
+  }
+
+  // Every mp4 inside a media entity, wherever x.com put it. Without a bitrate
+  // the resolution in the URL ranks the variants instead.
+  const collectMp4 = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    for (const value of Object.values(node)) {
+      if (typeof value === 'string' && /^https:.*\.mp4(\?|$)/.test(value)) {
+        const size = value.match(/\/(\d+)x(\d+)\//)
+        const rate = Number(node.bitrate ?? node.bit_rate ?? (size ? size[1] * size[2] : 0))
+        out.push({ content_type: 'video/mp4', url: value, bitrate: Math.trunc(rate) || 0 })
+      } else {
+        collectMp4(value, out)
+      }
+    }
+    return out
+  }
+
+  const convertMedia = (m) => {
+    const variants = collectMp4(m)
+    const kind = String(m.type).toLowerCase()
+    const type = kind.includes('gif')
+      ? 'animated_gif'
+      : kind.includes('video') || variants.length
+        ? 'video'
+        : 'photo'
+    if (type !== 'photo' && variants.length === 0) return null
+    return { ...m, type, video_info: { variants } }
+  }
+
+  // December 2026 layout -> the legacy fields the backend reads. Returns null
+  // when a video has no known file: saving it would store the thumbnail and
+  // mark the tweet as done.
+  const convertTweet = (t) => {
+    const entities = t.media_entities2 || []
+    const media = entities.map(convertMedia)
+    const bad = media.indexOf(null)
+    if (bad >= 0) {
+      unsafeWindow.__tbdShape = JSON.stringify(shapeOf(entities[bad]), null, 1)
+      console.warn(`[TBD] Skipped ${t.rest_id}: video file not found. Run copy(__tbdShape).`)
+      return null
+    }
+    return {
+      ...t,
+      __typename: 'Tweet',
+      legacy: {
+        ...t.legacy,
+        id_str: t.rest_id,
+        full_text: t.details.full_text,
+        created_at: rubyDate(t.details.created_at_ms),
+        extended_entities: { media },
+      },
+    }
+  }
+
+  // Finds tweets wherever they sit. Does not descend into a tweet, so quoted
+  // tweets are not mistaken for bookmarks.
+  const collectTweets = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (node.legacy && typeof node.legacy.full_text === 'string') {
+      const id = node.legacy.id_str || node.rest_id
+      if (id) {
+        out.push({ ...node, __typename: 'Tweet', legacy: { ...node.legacy, id_str: id } })
+        return out
+      }
+    }
+    if (node.rest_id && node.details && typeof node.details.full_text === 'string') {
+      out.push(convertTweet(node))
+      return out
+    }
+    for (const key of Object.keys(node)) collectTweets(node[key], out)
+    return out
+  }
+
+  // Structure only: key names and types, never values (type names excepted).
+  const shapeOf = (v, depth = 0) => {
+    if (Array.isArray(v)) return depth > 24 ? '[...]' : v.slice(0, 2).map((x) => shapeOf(x, depth + 1))
+    if (v && typeof v === 'object') {
+      if (depth > 24) return '{...}'
+      const o = {}
+      for (const k of Object.keys(v)) {
+        o[k] = k === '__typename' ? v[k] : shapeOf(v[k], depth + 1)
+      }
+      return o
+    }
+    return v === null ? 'null' : typeof v
+  }
+
+  // Rebuilds the envelope the backend knows how to read.
+  const handleTimeline = (text) => {
+    const docs = parseDocs(text)
+    const found = collectTweets(docs)
+    const tweets = found.filter(Boolean)
+    console.log(`[TBD] Bookmarks response: ${text.length} bytes, ${tweets.length}/${found.length} tweets`)
+    if (found.length > 0 && tweets.length === 0) {
+      UI.updateStatus('VIDEO SKIPPED', '#ff9f00')
+      return
+    }
+    if (tweets.length === 0) {
+      unsafeWindow.__tbdShape = JSON.stringify(shapeOf(docs), null, 1)
+      console.warn('[TBD] No known tweet format. Run copy(__tbdShape) to copy the structure.')
+      SyncFailures.note('NEW FORMAT')
+      return
+    }
+    const entries = tweets.map((result) => ({
+      content: { itemContent: { tweet_results: { result } } },
+    }))
+    postToBackend(
+      JSON.stringify({
+        data: {
+          bookmark_timeline_v2: {
+            timeline: { instructions: [{ type: 'TimelineAddEntries', entries }] },
+          },
+        },
+      })
+    )
+  }
+
+  const postToBackend = (payload) => {
+    GM_xmlhttpRequest({
+      method: 'POST',
+      url: RAW_SYNC_URL,
+      headers: { 'Content-Type': 'application/json' },
+      data: payload,
+      timeout: SYNC_TIMEOUT_MS,
+      onload: function (response) {
+        try {
+          const res = JSON.parse(response.responseText)
+          if (res.duplicate_limit_reached) {
+            SyncFailures.reset()
+            if (!UI.isForceMode()) {
+              Scroller.stop()
+              UI.updateStatus('LIMIT REACHED', '#ff0033')
+            } else {
+              // Silent continuation in Force Mode
+              console.log(`[TBD] Limit hit (Force). Saved: ${res.saved_count}`)
+            }
+          } else if (res.saved_count > 0) {
+            SyncFailures.reset()
+            UI.updateStatus(`SAVED:${res.saved_count}`, '#0f0')
+            // The backend did not find enough duplicates, so this page was
+            // largely new and more probably waits below it. A reload would
+            // only fetch the same first page again, so paginate by
+            // scrolling. Idempotent while a run is already in progress.
+            Scroller.start()
+          } else {
+            // Neither new tweets nor the duplicate signal means the
+            // response carried no usable timeline, which is what x.com
+            // returns once it starts rate limiting a scroll. Reading that
+            // as "page was new, keep going" would answer a rate limit with
+            // more requests, so it spends the same budget as an
+            // unreachable backend rather than resetting it.
+            SyncFailures.note('NO DATA')
+          }
+        } catch (e) {
+          SyncFailures.note('BACKEND ERR')
+        }
+      },
+      onerror: function (err) {
+        SyncFailures.note('CONN FAILED')
+      },
+      ontimeout: function () {
+        SyncFailures.note('SYNC TIMEOUT')
+      },
+    })
+  }
+
+  const originalFetch = unsafeWindow.fetch
+  unsafeWindow.fetch = function (input) {
+    const result = originalFetch.apply(this, arguments)
+    try {
+      const url = typeof input === 'string' ? input : String((input && input.url) || input)
+      if (isBookmarksUrl(url)) {
+        result
+          .then((response) => response.clone().text())
+          .then(handleTimeline)
+          .catch((e) => console.error('[TBD] Could not read bookmarks response', e))
+      } else if (url.includes('graphql')) {
+        noteIgnoredOp(url)
+      }
+    } catch (e) {}
+    return result
+  }
+
   const PageXHR = unsafeWindow.XMLHttpRequest
   const originalOpen = PageXHR.prototype.open
   const originalSend = PageXHR.prototype.send
@@ -299,55 +509,10 @@
       self.removeEventListener('load', onLoad)
       const url = self._gemini_url
 
-      if (typeof url === 'string' && url.includes('Bookmarks') && url.includes('graphql')) {
+      if (typeof url === 'string' && isBookmarksUrl(url)) {
         const responseData = self.responseText
         if (responseData) {
-          GM_xmlhttpRequest({
-            method: 'POST',
-            url: RAW_SYNC_URL,
-            headers: { 'Content-Type': 'application/json' },
-            data: responseData,
-            timeout: SYNC_TIMEOUT_MS,
-            onload: function (response) {
-              try {
-                const res = JSON.parse(response.responseText)
-                if (res.duplicate_limit_reached) {
-                  SyncFailures.reset()
-                  if (!UI.isForceMode()) {
-                    Scroller.stop()
-                    UI.updateStatus('LIMIT REACHED', '#ff0033')
-                  } else {
-                    // Silent continuation in Force Mode
-                    console.log(`[TBD] Limit hit (Force). Saved: ${res.saved_count}`)
-                  }
-                } else if (res.saved_count > 0) {
-                  SyncFailures.reset()
-                  UI.updateStatus(`SAVED:${res.saved_count}`, '#0f0')
-                  // The backend did not find enough duplicates, so this page was
-                  // largely new and more probably waits below it. A reload would
-                  // only fetch the same first page again, so paginate by
-                  // scrolling. Idempotent while a run is already in progress.
-                  Scroller.start()
-                } else {
-                  // Neither new tweets nor the duplicate signal means the
-                  // response carried no usable timeline, which is what x.com
-                  // returns once it starts rate limiting a scroll. Reading that
-                  // as "page was new, keep going" would answer a rate limit with
-                  // more requests, so it spends the same budget as an
-                  // unreachable backend rather than resetting it.
-                  SyncFailures.note('NO DATA')
-                }
-              } catch (e) {
-                SyncFailures.note('BACKEND ERR')
-              }
-            },
-            onerror: function (err) {
-              SyncFailures.note('CONN FAILED')
-            },
-            ontimeout: function () {
-              SyncFailures.note('SYNC TIMEOUT')
-            },
-          })
+          handleTimeline(responseData)
         }
       } else if (typeof url === 'string' && url.includes('graphql')) {
         noteIgnoredOp(url)
